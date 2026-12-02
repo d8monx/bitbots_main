@@ -1,11 +1,12 @@
-# Integrating Depth Anything 3 as `bitbots_depth`
+# Integrating Depth Anything 3 into `bitbots_vision`
 
 This document describes how
 [Depth Anything 3](https://github.com/ByteDance-Seed/Depth-Anything-3) (DA3)
 monocular depth estimation is integrated into this workspace. DA3 is exported
-to ONNX outside the workspace and runs inside a new ROS 2 package,
-`bitbots_depth`, on ONNX Runtime, reusing the inference approach of
-`bitbots_vision`. PyTorch is not part of the workspace or the robot software.
+to ONNX outside the workspace and runs as a new `depth` node inside the
+existing `bitbots_vision` package. It uses ONNX Runtime and shares the
+inference setup of the RF-DETR vision. PyTorch is not part of the workspace or
+the robot software.
 
 The
 [GerdsenAI ROS 2 DA3 wrapper](https://github.com/GerdsenAI/GerdsenAI-Depth-Anything-3-ROS2-Wrapper)
@@ -27,7 +28,7 @@ implemented (see [AGENTS.md](AGENTS.md)).
 | D3 | **Model:** CC BY-NC 4.0 is acceptable (university project), so every DA3 variant may be used. DA3-Small and DA3-Base are considered safe for the compute budget; DA3-Large may fit. The final choice follows benchmarks. | The pipeline must support several variants with no code change (model = data package). A benchmark step is part of the plan (§11). |
 | D4 | **No PyTorch** in the workspace. Depth-specific additions go into a **dedicated Pixi feature** rather than `feature.ros`. | Runtime uses ONNX Runtime only. The dedicated feature holds the DA3 model packages (§7). |
 | D5 | **Fork** the GerdsenAI wrapper. Do **not** run the wrapper on the robot (or in the workspace at all). The fork is used only as a source for ONNX export and reference code. | No `src/lib` import, no `.gitrepo`, no wrapper patches in this repository. Export runs in the fork's own environment (§4). |
-| D6 | **ONNX export** plus a new package **`bitbots_depth`** instead of extending `bitbots_vision`. | New `ament_cmake` package modelled on `bitbots_vision` (§6). `bitbots_vision` stays unchanged. |
+| D6 | **ONNX export**, and **extend `bitbots_vision`** (tutor's recommendation) instead of creating a separate package. DA3 runs as a **separate `depth` node** (own executable) in that package, not inside the existing `VisionNode`. | The depth code, parameters, launch, and tests live in `bitbots_vision` and share its ONNX Runtime setup and model path handling (§6). Because it is a separate node, DA3 latency does not slow down RF-DETR, and depth can be rate-limited or disabled on its own. |
 
 ---
 
@@ -84,7 +85,8 @@ with input resizing during export (§4).
   conda-misc: bitbots_model_da3_<variant>   ──►  Pixi feature `depth` (this repo)
                                                    │
   zed/zed_node/rgb/image_rect_color ─┐             ▼
-  zed/zed_node/rgb/camera_info  ─────┴──►  bitbots_depth (C++, ONNX Runtime)
+  zed/zed_node/rgb/camera_info  ─────┴──►  bitbots_vision `depth` node (C++, ONNX Runtime)
+                                           (separate from the RF-DETR `vision` node)
                                                    │
                        depth image / camera_info / confidence (metric, §10)
                                                    │
@@ -160,30 +162,49 @@ engines to this repository.
 
 ---
 
-## 6. New package `bitbots_depth`
+## 6. Extending `bitbots_vision` with a `depth` node
 
-### 6.1 Location and build
+### 6.1 Layout and build
 
-- `src/bitbots_depth/` (sibling of `src/bitbots_vision`), `ament_cmake`, C++.
-- C++ instead of Python because the only GPU-capable ONNX Runtime in the
-  workspace is the C++ `libonnxruntime-webgpu`. The Python `onnxruntime` is
-  CPU only.
-- Reuse the `bitbots_vision` patterns:
-  - ONNX Runtime discovery from
-    [CMakeLists.txt](src/bitbots_vision/CMakeLists.txt),
-  - a processing library **without** ONNX Runtime for unit tests, plus a
-    separate inference library (as `bitbots_vision` does),
-  - `generate_parameter_library` for parameters,
-  - model path resolution from a conda package name, as in
-    [vision_parameters.yaml](src/bitbots_vision/config/vision_parameters.yaml).
-- The execution-provider fallback logic from `RfdetrHandler` is copied at
-  first. Extracting it into a shared helper library is a possible follow-up
-  refactor, but it is out of scope here so that `bitbots_vision` stays
-  untouched.
-- `package.xml` dependencies: `rclcpp`, `sensor_msgs`, `cv_bridge`,
-  `generate_parameter_library`, `tf2_ros` (for scale recovery, §10.2), plus
-  `soccer_vision_3d_msgs` / `soccer_vision_2d_msgs` if object distances are
-  computed here (§10.3). All of these already exist in the workspace.
+DA3 is added to [src/bitbots_vision](src/bitbots_vision) as a second
+executable, `depth`, next to the existing `vision` executable. Both nodes
+follow the same structure and share code where it makes sense.
+
+- **C++**, because the only GPU-capable ONNX Runtime in the workspace is the
+  C++ `libonnxruntime-webgpu`. The Python `onnxruntime` is CPU only.
+- **Shared ONNX Runtime setup.** The execution-provider fallback and the
+  CPU-only retry currently live in
+  [rfdetr_handler.cpp](src/bitbots_vision/src/rfdetr_handler.cpp). Extract
+  them into a small helper (e.g. `onnx_session.hpp`/`.cpp`) in
+  `bitbots_vision_lib`, used by both `RfdetrHandler` and the new
+  `DepthHandler`. This is a behaviour-preserving refactor and is covered by
+  the existing `test_rfdetr_handler`.
+- **Shared model path resolution.** `resolve_model_path` is currently a
+  private method of `VisionNode` in
+  [vision_node.cpp](src/bitbots_vision/src/vision_node.cpp). Move it into
+  the processing library so both nodes resolve conda model package names the
+  same way.
+- **New sources** (names are suggestions):
+  - `depth_processing.hpp/.cpp`: pre-processing, intrinsics scaling, metric
+    conversion, scale recovery, back-projection. Goes into
+    `bitbots_vision_processing` (no ONNX Runtime), so it can be unit tested.
+  - `depth_model_config.hpp/.cpp`: parser for the DA3 `model_config.yaml`
+    (§5). It stays separate from the existing
+    [model_config.hpp](src/bitbots_vision/include/bitbots_vision/model_config.hpp),
+    which requires RF-DETR detection classes.
+  - `depth_handler.hpp/.cpp`: ONNX session, input/output introspection, and
+    inference. Goes into `bitbots_vision_lib`.
+  - `depth_node.cpp`: the ROS node and the `depth` executable.
+- **Parameters:** a second `generate_parameter_library` target, e.g.
+  `depth_parameters` from `config/depth_parameters.yaml`, so that the
+  parameter sets of the two nodes stay independent.
+- **[CMakeLists.txt](src/bitbots_vision/CMakeLists.txt):** add the new
+  sources to the existing libraries, add the `depth` executable and its
+  parameter library, and add both to the `install(TARGETS ...)` list.
+- **[package.xml](src/bitbots_vision/package.xml):** new dependencies
+  `tf2_ros` (scale recovery, §10.2) and `soccer_vision_3d_msgs` (object
+  distances, §10.3). Both are already in the workspace. Update the package
+  description to mention depth estimation.
 
 ### 6.2 Node behaviour
 
@@ -194,7 +215,7 @@ engines to this repository.
   the shared GPU (§9).
 - Pre-processing: `bgra8` → RGB, resize to the model input resolution, and
   convert to a float tensor (normalisation is in the graph, §4).
-- Inference through ONNX Runtime with the provider chain described in §9.
+- Inference through ONNX Runtime with the shared provider chain (§6.1, §9).
 - Post-processing:
   - metric models: convert to metres using the focal length from
     `camera_info`, scaled to the model input resolution (§10.1).
@@ -208,17 +229,23 @@ engines to this repository.
 - A parameter controls whether depth is published at model resolution
   (cheaper; consumers use the scaled `camera_info`) or resized to the camera
   resolution.
-- Logs inference time and the active execution provider at start-up, as
-  `bitbots_vision` does.
+- Logs inference time and the active execution provider at start-up, as the
+  `vision` node does.
 
 ### 6.3 Tests
 
-- gtest unit tests for the processing library: intrinsics scaling,
-  metric conversion, scale-recovery estimator (synthetic data), pixel ↔ ray
-  back-projection, and model config parsing.
-- Inference tests that need a model package are skipped when the model is not
-  installed, so `pixi run -e default test` works in CI without the `depth`
-  feature.
+New gtest files in [src/bitbots_vision/test](src/bitbots_vision/test),
+registered in [CMakeLists.txt](src/bitbots_vision/CMakeLists.txt) like the
+existing ones:
+
+- unit tests for the depth processing code: intrinsics scaling, metric
+  conversion, scale-recovery estimator (synthetic data), pixel ↔ ray
+  back-projection, and DA3 model config parsing.
+- a `DepthHandler` test that is skipped when no DA3 model package is
+  installed, so `pixi run -e default test` still works in CI without the
+  `depth` feature.
+- the existing `RfdetrHandler` tests must still pass after the shared ONNX
+  Runtime helper is extracted.
 
 ---
 
@@ -228,9 +255,10 @@ engines to this repository.
 > environment layout with the team **before** editing
 > [pixi.toml](pixi.toml) or regenerating `pixi.lock`.
 
-`bitbots_depth` needs no new runtime libraries. ONNX Runtime, OpenCV,
+The depth node needs no new runtime libraries. ONNX Runtime, OpenCV,
 `cv_bridge`, TF, and the soccer message packages are already in
-`feature.ros`, so the package builds in the `default` environment and in CI.
+`feature.ros`, so `bitbots_vision` keeps building in the `default`
+environment and in CI.
 
 Per D4, the DA3 model packages go into a dedicated feature so that `default`
 and CI do not download large models:
@@ -261,45 +289,50 @@ No PyTorch, no PyPI packages, and no CUDA `system-requirements` are added.
 
 ## 8. Launch and configuration
 
-### 8.1 Parameter file
+### 8.1 Parameter files
 
-Canonical defaults go in the `generate_parameter_library` definition, e.g.
-`src/bitbots_depth/config/depth_parameters.yaml`. The deployed values go in
-`src/bitbots_depth/config/depthparams.yaml`, following the
-`bitbots_vision` split between `vision_parameters.yaml` and
-`visionparams.yaml`. Document parameters by purpose, not by concrete values.
+Canonical defaults go in the new `generate_parameter_library` definition
+`src/bitbots_vision/config/depth_parameters.yaml`. The deployed values go in
+`src/bitbots_vision/config/depthparams.yaml`. This mirrors the existing split
+between
+[vision_parameters.yaml](src/bitbots_vision/config/vision_parameters.yaml)
+and [visionparams.yaml](src/bitbots_vision/config/visionparams.yaml).
+Document parameters by purpose, not by concrete values.
 
 ### 8.2 Launch file
 
-`src/bitbots_depth/launch/depth.launch` (XML, like `bitbots_vision`):
+Extend the existing
+[bitbots_vision/launch/vision.launch](src/bitbots_vision/launch/vision.launch)
+with a `depth` arg (default `false` until performance is validated) that
+starts the second node:
 
 ```xml
-<launch>
-    <arg name="sim" default="false" description="true: activates simulation time" />
+<arg name="depth" default="false"
+     description="true: starts the Depth Anything 3 depth node" />
 
-    <node pkg="bitbots_depth" exec="depth_node" name="bitbots_depth" output="screen">
-        <param from="$(find-pkg-share bitbots_depth)/config/depthparams.yaml" />
-        <param name="use_sim_time" value="$(var sim)" />
-    </node>
-</launch>
+<node if="$(var depth)" pkg="bitbots_vision" exec="depth" name="bitbots_depth" output="screen">
+    <param from="$(find-pkg-share bitbots_vision)/config/depthparams.yaml" />
+    <param name="use_sim_time" value="$(var sim)" />
+</node>
 ```
+
+The existing `vision` node stays as it is.
 
 ### 8.3 Wiring into the bringup
 
-1. Add a `depth` arg (default `false` until performance is validated) to
+1. Add a `depth` arg (default `false`) to
    [bitbots_bringup/launch/vision.launch](src/bitbots_misc/bitbots_bringup/launch/vision.launch)
-   and include `bitbots_depth/launch/depth.launch` when it is set, passing
-   `sim`.
+   and pass it to the included `bitbots_vision/launch/vision.launch`.
 2. Propagate the arg through
    [vision_standalone.launch](src/bitbots_misc/bitbots_bringup/launch/vision_standalone.launch),
    [highlevel.launch](src/bitbots_misc/bitbots_bringup/launch/highlevel.launch),
    [teamplayer.launch](src/bitbots_misc/bitbots_bringup/launch/teamplayer.launch),
    and `TEAMPLAYER_ARGS` in
    [mujoco_simulation.launch.py](src/bitbots_misc/bitbots_bringup/launch/mujoco_simulation.launch.py).
-3. Add `<exec_depend>bitbots_depth</exec_depend>` to
-   [bitbots_bringup/package.xml](src/bitbots_misc/bitbots_bringup/package.xml).
-   No condition is needed because the package builds everywhere. Only the
-   model is environment-specific.
+3. No `package.xml` change is needed in `bitbots_bringup`, because
+   [bitbots_bringup/package.xml](src/bitbots_misc/bitbots_bringup/package.xml)
+   already declares `exec_depend` on `bitbots_vision`. Only the model package
+   depends on the environment.
 4. Simulation: the node runs in each robot's domain on the bridged camera
    topics, so the domain-bridge config needs no change unless depth should be
    visible in the main domain.
@@ -369,8 +402,11 @@ changing the model package only.
 
 ### 10.3 Object distances (first downstream consumer)
 
-- Synchronise `depth/image` with `balls_in_image` / `robots_in_image` by
-  exact stamp (all share the input image header).
+- Computed in the `depth` node, which subscribes to `balls_in_image` /
+  `robots_in_image` from the `vision` node in the same package. Match them to
+  `depth/image` by exact stamp (all share the input image header). Because
+  the depth node may skip frames, detections without a matching depth frame
+  are dropped, not paired with an older depth image.
 - Sample a robust depth inside each detection (e.g. median of the central
   region or the lower part of the box). Back-project with `camera_info` and
   transform into the target frame via TF.
@@ -415,10 +451,15 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
 
 ## 12. Documentation
 
-- `src/bitbots_depth/README.md` and a manual page (e.g.
-  `src/bitbots_depth/docs/manual/`) describing the node, the topics, the model
-  directory layout, metric vs. relative handling, the `depth` Pixi
-  environment, and the export workflow (with a link to the fork).
+- A new manual page next to
+  [rfdetr_vision.rst](src/bitbots_vision/docs/manual/rfdetr_vision.rst)
+  (e.g. `depth_anything.rst`, linked from
+  [index.rst](src/bitbots_vision/docs/index.rst)) describing the `depth`
+  node, the topics, the DA3 model directory layout, metric vs. relative
+  handling, the `depth` Pixi environment, and the export workflow (with a
+  link to the fork).
+- Update [src/bitbots_vision/README.md](src/bitbots_vision/README.md) and the
+  `package.xml` description to mention the depth node.
 - State each model's licence. CC BY-NC 4.0 variants are acceptable for this
   project but must not be redistributed for commercial use.
 - Document the new `depth` launch arg in the bringup docs.
@@ -429,13 +470,14 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
 
 1. Fork: ONNX export plus parity check pass for the candidate variants.
 2. `pixi install -e depth` solves on `linux-64` and `linux-aarch64`.
-3. `pixi run -e default build --packages-select bitbots_depth` and
-   `pixi run -e default test --packages-select bitbots_depth` pass without
-   a model installed.
-4. `pixi run -e depth test --packages-select bitbots_depth` passes with the
-   model installed.
+3. `pixi run -e default build --packages-select bitbots_vision` and
+   `pixi run -e default test --packages-select bitbots_vision` pass without
+   a DA3 model installed, including the existing RF-DETR tests.
+4. `pixi run -e depth test --packages-select bitbots_vision` passes with the
+   DA3 model installed.
 5. Offline: play a rosbag with the ZED image and `camera_info` topics, run
-   `depth.launch`, then check `ros2 topic hz`, stamps and frames on
+   `bitbots_vision/launch/vision.launch depth:=true`, then check that the
+   RF-DETR outputs are unchanged, `ros2 topic hz`, stamps and frames on
    `depth/image`, and the active execution provider in the log.
 6. Simulation: `ros2 launch bitbots_bringup mujoco_simulation.launch.py`
    with `depth:=true`. Verify `use_sim_time` and compare object distances
@@ -453,10 +495,11 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
 |-----------------|--------|
 | Fork of GerdsenAI wrapper (separate repo) | ONNX export + parity tooling; PyTorch lives only there |
 | `conda-misc` channel | `bitbots_model_da3_*` packages (ONNX + `model_config.yaml` + licence) |
-| `src/bitbots_depth/` (new) | C++ node, processing lib, parameters, launch, config, tests, docs |
+| [src/bitbots_vision](src/bitbots_vision) | New `depth` executable, `DepthHandler`, depth processing and model config, `depth_parameters` library, `depthparams.yaml`, tests, docs. ONNX session setup and model path resolution extracted into shared helpers used by both nodes. |
+| [bitbots_vision/launch/vision.launch](src/bitbots_vision/launch/vision.launch) | `depth` arg that starts the `depth` node |
+| [bitbots_vision/package.xml](src/bitbots_vision/package.xml) | `tf2_ros`, `soccer_vision_3d_msgs` dependencies; description update |
 | [pixi.toml](pixi.toml) / `pixi.lock` | New `depth` feature (model packages) + `depth` environment; later added to the robot environment (after team approval) |
 | [bitbots_bringup launch files](src/bitbots_misc/bitbots_bringup/launch) | `depth` arg propagated through vision/standalone/highlevel/teamplayer/MuJoCo launches |
-| [bitbots_bringup/package.xml](src/bitbots_misc/bitbots_bringup/package.xml) | `exec_depend` on `bitbots_depth` |
 | [rosbag_record.launch.py](src/bitbots_misc/bitbots_bringup/launch/rosbag_record.launch.py), monitoring configs | Optional topics / visualisation |
 | Robot setup (only if adopted) | ONNX Runtime build with TensorRT provider for Jetson (§9) |
 
@@ -468,8 +511,8 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
    create `robot_depth`? (§7)
 2. Jetson: stay with WebGPU, or build ONNX Runtime with the TensorRT provider?
    (§9)
-3. Object distances: computed in `bitbots_depth` or in a separate node, and
-   replace, fuse with, or complement `soccer_ipm`? (§10.3)
+3. Object distances: replace, fuse with, or complement the `soccer_ipm`
+   positions? (§10.3)
 4. Name and owner of the fork, and who builds and uploads the `conda-misc`
    model packages. (§4, §5)
 5. Export resolution(s) and whether DA3 runs on every frame or rate-limited.

@@ -1,0 +1,31 @@
+model:
+  variant: da3-base
+  upstream_checkpoint: depth-anything/DA3-BASE
+  license: apache-2.0
+
+input:
+  name: pixel_values
+  # Layout is [batch, num_images, 3, height, width]; batch and num_images are 1.
+  width: 672
+  height: 378
+  # Height and width have to be multiples of this value.
+  patch_size: 14
+  channel_order: rgb
+  # Pixel values are scaled to [0, 1] before mean/std normalization.
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  # Cubic when the target is larger than the source image, area otherwise.
+  resize_interpolation_upscale: cubic
+  resize_interpolation_downscale: area
+
+output:
+  depth:
+    name: predicted_depth
+    # relative: depth with an unknown scale, metric: meters
+    kind: relative
+  confidence:
+    name: confidence
+  extrinsics:
+    name: extrinsics
+  intrinsics:
+    name: intrinsics

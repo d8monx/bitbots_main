@@ -19,6 +19,147 @@ implemented (see [AGENTS.md](AGENTS.md)).
 
 ---
 
+## 0. Step-by-step implementation order
+
+The sections below describe *what* gets built. This section gives the *order*
+to build it in. Each step ends with something you can test, so problems show
+up early and in small pieces. Start with one model (DA3-Small, one resolution,
+fp32) and add the other variants only once the whole chain works.
+
+The key shortcut: the existing model path resolution accepts a **plain
+directory path** as well as a conda package name (`resolve_model_path` in
+[vision_node.cpp](src/bitbots_vision/src/vision_node.cpp)). So until §11 you
+can point the node at a locally exported model directory. No `pixi.toml`
+change, conda package, or team approval for dependencies is needed for that
+part.
+
+### Phase A: Preparation (no code in this repo)
+
+1. **Settle the blocking open questions** (§15) with the team/tutor: owner and
+   name of the fork (Q4), and a first export resolution (Q5). Q1–Q3 can wait
+   until Phase F.
+2. **Create a branch** `feature/da3-depth-node` from `main` (see
+   [AGENTS.md](AGENTS.md#git-conventions)).
+3. **Check the baseline:** run `pixi run -e default build --packages-select bitbots_vision`
+   and `pixi run -e default test --packages-select bitbots_vision`, so you know
+   all tests pass before you change anything.
+4. **Get sample data ready:** reuse the MuJoCo renders and rosbag frames from
+   [mde_evaluation](mde_evaluation) (`data/sim/`, `data/frames/`). They serve
+   as parity-check inputs and later as ground truth for distance errors.
+
+### Phase B: ONNX export in the fork (§4, §5)
+
+5. **Fork and set up** the GerdsenAI wrapper in its own environment with
+   PyTorch and DA3. Pin the upstream DA3 commit.
+6. **Export DA3-Small:** single view, depth (+ optional confidence) outputs
+   only, fixed input size (multiple of the patch size, camera aspect ratio),
+   normalisation and channel order baked into the graph, fp32.
+7. **Parity check** with Python `onnxruntime` (CPU) against PyTorch on the
+   sample frames from step 4. Do not continue until the outputs match.
+8. **Write the model directory** (`onnx/da3.onnx`, `model_config.yaml`,
+   `LICENSE`, §5) to a local path, e.g. `~/models/da3_small_<res>_fp32/`.
+   Keep it outside the repository.
+9. Later, repeat 6–8 for `DA3METRIC-LARGE` (checks the metric conversion and
+   which resolution the focal length refers to), then for Base/Large and fp16.
+
+### Phase C: Refactors in `bitbots_vision` (no behaviour change, §6.1)
+
+Do these as separate `refactor:` commits before adding any depth code, so a
+regression points straight at the refactor.
+
+10. **Move `resolve_model_path`** from `VisionNode` into the processing
+    library as a free function that takes a logger. Have `VisionNode` call it.
+11. **Extract the ONNX session setup** (`build_session_options`, the
+    `BITBOTS_VISION_FORCE_CPU` check, and the CPU-only retry) from
+    [rfdetr_handler.cpp](src/bitbots_vision/src/rfdetr_handler.cpp) into
+    `onnx_session.hpp/.cpp` in `bitbots_vision_lib`. Have `RfdetrHandler` use
+    it.
+12. **Verify:** build and test `bitbots_vision`. All existing tests (especially
+    `test_rfdetr_handler`) must still pass. Optionally run the `vision` node
+    on a rosbag and compare its log and output with the baseline.
+
+### Phase D: Pure depth logic + unit tests (no ROS, no ONNX, §6.1, §6.3, §10)
+
+Write each function together with its gtest (test-first works well here,
+because everything can be checked on synthetic data).
+
+13. **`depth_model_config`:** parse the DA3 `model_config.yaml`. Invalid or
+    missing fields must fail loudly (see AGENTS.md "Failure Handling"). Test
+    with a valid file and with broken ones.
+14. **`depth_processing`, step by step:**
+    1. pre-processing: `bgra8` → RGB, resize, float tensor (NCHW),
+    2. intrinsics scaling from camera resolution to model resolution,
+    3. metric conversion (`metric` output kind),
+    4. pixel ↔ ray back-projection,
+    5. ray–ground-plane intersection plus robust scale estimate (median
+       ratio). Return `std::optional` when there are too few ground pixels.
+15. **Register the tests** in [CMakeLists.txt](src/bitbots_vision/CMakeLists.txt)
+    and run `pixi run -e default test --packages-select bitbots_vision`.
+
+### Phase E: Inference and the `depth` node (§6.1, §6.2, §8)
+
+16. **`DepthHandler`:** create the session with the shared helper from step 11,
+    check the input/output names and shapes against `model_config.yaml`, and
+    run inference. Add a test that is **skipped** when no DA3 model is found
+    (e.g. through an environment variable that holds the local model
+    directory).
+17. **Check the WebGPU graph split (§4, step 4):** load the model from step 8
+    with verbose ONNX Runtime logging and look for nodes that run on CPU. If
+    there are many, go back to the export (step 6) and fix them there.
+18. **`depth_parameters.yaml`** (generate_parameter_library) and
+    **`depthparams.yaml`**: model path, topics, output resolution, rate limit,
+    debug outputs.
+19. **`depth_node.cpp`, minimal version:** subscribe to image + `camera_info`
+    (sensor-data QoS, keep only the latest frame), run inference, and publish
+    `depth/image` (relative first, no scaling) with the input header, plus
+    `depth/camera_info`. Log the active provider and the inference time.
+20. **CMake / package.xml:** `depth` executable, parameter library, install
+    targets. Add the `depth` arg to
+    [bitbots_vision/launch/vision.launch](src/bitbots_vision/launch/vision.launch)
+    (§8.2).
+21. **First end-to-end test (offline):** play a rosbag, start the launch file
+    with `depth:=true`, and set the model path to the local directory from
+    step 8. Check `ros2 topic hz`, stamps/frame IDs, and the depth image in
+    RViz/Foxglove. Make sure the RF-DETR outputs are unchanged.
+22. **Add the metric parts:** the `metric` branch (with a `DA3METRIC-LARGE`
+    export) and scale recovery for `relative` models. This needs the TF camera
+    pose plus a source of ground pixels (§10.2), and adds the new `tf2_ros`
+    dependency. Then add `depth/confidence`, `depth/debug_image`, and rate
+    limiting.
+23. **Object distances (§10.3):** subscribe to `balls_in_image` /
+    `robots_in_image`, match them to depth frames by exact stamp, sample a
+    robust depth per box, back-project, transform via TF, and publish
+    `soccer_vision_3d_msgs` on **separate** topics (new dependency
+    `soccer_vision_3d_msgs`).
+24. **Simulation check:** wire the `depth` arg through the bringup launch
+    files (§8.3) and run `mujoco_simulation.launch.py` with `depth:=true`.
+    Compare the published ball/robot distances with the simulation's ground
+    truth.
+
+### Phase F: Models, dependencies, benchmarks (approval needed, §5, §7, §9, §11)
+
+25. **Propose the Pixi layout to the team** (§7, Q1) and get it confirmed. Only
+    then build the `bitbots_model_da3_*` packages with rattler-build, upload
+    them to `conda-misc`, add the `depth` feature/environment to
+    [pixi.toml](pixi.toml), and regenerate `pixi.lock`. Check that
+    `pixi install -e depth` solves on both platforms.
+26. **Dev-PC benchmark** of all exported variants (§11.1).
+27. **Jetson benchmark**, only with explicit approval (§11.2). Its results
+    decide Q2 (WebGPU vs. TensorRT build) and Q5 (resolution, rate limit).
+28. **Choose the model** and pin its package (§11.3). Decide with the team
+    whether to replace, fuse with, or complement the IPM positions (Q3).
+
+### Phase G: Finishing up (§8.4, §12, §13)
+
+29. **Documentation:** `depth_anything.rst`, README, package description,
+    launch arg docs, licences.
+30. **Optional:** rosbag topics and monitoring configs (§8.4).
+31. **Go through the validation checklist** (§13): full workspace build and
+    test, `pixi run -e default format`, review the diff, and open a PR
+    against `main`.
+
+---
+
 ## 1. Decisions
 
 | # | Decision | Consequence for this plan |

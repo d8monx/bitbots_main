@@ -1,0 +1,35 @@
+{
+  "bag_path": "/home/4musial/Uni/projekt2627/onnx-da3/mde_sim_new",
+  "topics": [
+    {
+      "name": "/clock",
+      "directory": "clock",
+      "message_count": 32941
+    },
+    {
+      "name": "/tf",
+      "directory": "tf",
+      "message_count": 17511
+    },
+    {
+      "name": "/joint_states",
+      "directory": "joint_states",
+      "message_count": 8300
+    },
+    {
+      "name": "/tf_static",
+      "directory": "tf_static",
+      "message_count": 3
+    },
+    {
+      "name": "/zed/zed_node/rgb/camera_info",
+      "directory": "zed__zed_node__rgb__camera_info",
+      "message_count": 1035
+    },
+    {
+      "name": "/zed/zed_node/rgb/image_rect_color",
+      "directory": "zed__zed_node__rgb__image_rect_color",
+      "message_count": 968
+    }
+  ]
+}

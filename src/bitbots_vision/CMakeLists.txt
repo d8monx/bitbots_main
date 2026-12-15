@@ -128,7 +128,7 @@ generate_parameter_library(vision_parameters config/vision_parameters.yaml)
 add_library(
   bitbots_vision_processing SHARED
   src/rfdetr_processing.cpp src/debug_image.cpp src/model_config.cpp
-  src/onnx_layernorm_decomposition.cpp)
+  src/model_path.cpp src/onnx_layernorm_decomposition.cpp)
 
 target_include_directories(
   bitbots_vision_processing
@@ -136,6 +136,8 @@ target_include_directories(
          $<INSTALL_INTERFACE:include>)
 
 target_link_libraries(bitbots_vision_processing PUBLIC yaml-cpp ${OpenCV_LIBS})
+
+ament_target_dependencies(bitbots_vision_processing PUBLIC rclcpp)
 
 # ---------------------------------------------------------------------------
 # Full vision library (includes the inference handler(s)) – used by the node and
@@ -227,6 +229,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_model_config test/test_model_config.cpp)
   target_link_libraries(test_model_config bitbots_vision_processing)
+
+  ament_add_gtest(test_model_path test/test_model_path.cpp)
+  target_link_libraries(test_model_path bitbots_vision_processing)
 
   ament_add_gtest(test_debug_image test/test_debug_image.cpp)
   target_link_libraries(test_debug_image bitbots_vision_processing)

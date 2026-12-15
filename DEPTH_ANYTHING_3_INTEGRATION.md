@@ -4,8 +4,9 @@ This document describes how
 [Depth Anything 3](https://github.com/ByteDance-Seed/Depth-Anything-3) (DA3)
 monocular depth estimation is integrated into this workspace. DA3 is exported
 to ONNX outside the workspace and runs as a new `depth` node inside the
-existing `bitbots_vision` package. It uses ONNX Runtime and shares the
-inference setup of the RF-DETR vision. PyTorch is not part of the workspace or
+existing `bitbots_vision` package. Like the RF-DETR vision, it runs on native
+TensorRT where that is available (Jetson) and on ONNX Runtime everywhere else,
+and it shares the inference setup of both backends. PyTorch is not part of the workspace or
 the robot software.
 
 The
@@ -39,13 +40,18 @@ part.
    name of the fork (Q4), and a first export resolution (Q5). Q1–Q3 can wait
    until Phase F.
 2. **Create a branch** `feature/da3-depth-node` from `main` (see
-   [AGENTS.md](AGENTS.md#git-conventions)).
+   [AGENTS.md](AGENTS.md#git-conventions)). `main` must already contain the
+   native TensorRT backend (upstream PR bit-bots/bitbots_main#1119). On the
+   `integration` branch it is only cherry-picked.
 3. **Check the baseline:** run `pixi run -e default build --packages-select bitbots_vision`
    and `pixi run -e default test --packages-select bitbots_vision`, so you know
    all tests pass before you change anything.
-4. **Get sample data ready:** reuse the MuJoCo renders and rosbag frames from
-   [mde_evaluation](mde_evaluation) (`data/sim/`, `data/frames/`). They serve
-   as parity-check inputs and later as ground truth for distance errors.
+4. **Get sample data ready:** the simulation frames with camera poses in
+   [da3/data/da3_sim_test](da3/data/da3_sim_test), plus the MuJoCo renders and
+   rosbag frames from `mde_evaluation` (`data/sim/`, `data/frames/`). That
+   folder lives on the `mde` branch and its `data/` is not in git, so
+   regenerate it with the scripts there. The frames serve as parity-check
+   inputs and later as ground truth for distance errors.
 
 ### Phase B: ONNX export in the fork (§4, §5)
 
@@ -60,7 +66,8 @@ part.
    `LICENSE`, §5) to a local path, e.g. `~/models/da3_small_<res>_fp32/`.
    Keep it outside the repository.
 9. Later, repeat 6–8 for `DA3METRIC-LARGE` (checks the metric conversion and
-   which resolution the focal length refers to), then for Base/Large and fp16.
+   which resolution the focal length refers to), then for Base/Large. fp16
+   exports are only relevant for the ONNX Runtime backend (§9).
 
 ### Phase C: Refactors in `bitbots_vision` (no behaviour change, §6.1)
 
@@ -69,14 +76,23 @@ regression points straight at the refactor.
 
 10. **Move `resolve_model_path`** from `VisionNode` into the processing
     library as a free function that takes a logger. Have `VisionNode` call it.
-11. **Extract the ONNX session setup** (`build_session_options`, the
-    `BITBOTS_VISION_FORCE_CPU` check, and the CPU-only retry) from
-    [rfdetr_handler.cpp](src/bitbots_vision/src/rfdetr_handler.cpp) into
-    `onnx_session.hpp/.cpp` in `bitbots_vision_lib`. Have `RfdetrHandler` use
-    it.
+11. **Extract the model-independent part of both backends** into
+    `bitbots_vision_lib`, as two separate commits (details in §6.1):
+    1. *ONNX Runtime:* `build_session_options`, the `BITBOTS_VISION_FORCE_CPU`
+       check, and the CPU-only retry move from
+       [rfdetr_handler.cpp](src/bitbots_vision/src/rfdetr_handler.cpp) into
+       `onnx_session.hpp/.cpp`. `RfdetrHandler` uses it.
+    2. *TensorRT:* engine build, engine cache, CUDA buffers, and CUDA graph
+       capture move from
+       [tensorrt_handler.cpp](src/bitbots_vision/src/tensorrt_handler.cpp)
+       into `tensorrt_engine.hpp/.cpp`. `TensorRtHandler` uses it.
 12. **Verify:** build and test `bitbots_vision`. All existing tests (especially
-    `test_rfdetr_handler`) must still pass. Optionally run the `vision` node
-    on a rosbag and compare its log and output with the baseline.
+    `test_rfdetr_handler` and `test_onnx_layernorm_decomposition`) must still
+    pass. Optionally run the `vision` node on a rosbag and compare its log and
+    output with the baseline. Step 11.2 is **not compiled** on a machine
+    without TensorRT and CUDA, so a green build on the dev PC or in CI says
+    nothing about it. It needs a build and a comparison run on a Jetson
+    (explicit approval required) before it is merged.
 
 ### Phase D: Pure depth logic + unit tests (no ROS, no ONNX, §6.1, §6.3, §10)
 
@@ -98,21 +114,29 @@ because everything can be checked on synthetic data).
 
 ### Phase E: Inference and the `depth` node (§6.1, §6.2, §8)
 
-16. **`DepthHandler`:** create the session with the shared helper from step 11,
-    check the input/output names and shapes against `model_config.yaml`, and
-    run inference. Add a test that is **skipped** when no DA3 model is found
-    (e.g. through an environment variable that holds the local model
-    directory).
-17. **Check the WebGPU graph split (§4, step 4):** load the model from step 8
-    with verbose ONNX Runtime logging and look for nodes that run on CPU. If
-    there are many, go back to the export (step 6) and fix them there.
+16. **Depth handlers:** define `DepthHandlerInterface` and implement the ONNX
+    Runtime backend (`DepthOnnxHandler`) first, with the shared helper from
+    step 11.1. Check the input/output names and shapes against
+    `model_config.yaml`, and run inference. Add a test that is **skipped**
+    when no DA3 model is found (e.g. through an environment variable that
+    holds the local model directory). The TensorRT backend follows in
+    step 24, so the node can be finished on the dev PC first.
+17. **Check the model on both backends (§4, step 4):**
+    - *ONNX Runtime:* load the model from step 8 with verbose logging and look
+      for nodes that run on CPU instead of WebGPU.
+    - *TensorRT:* check early that the parser of the JetPack TensorRT version
+      accepts the DA3 graph. This is the largest open risk for the Jetson, and
+      it does not need the finished node.
+
+    If either one has problems, go back to the export (step 6) and fix them
+    there.
 18. **`depth_parameters.yaml`** (generate_parameter_library) and
     **`depthparams.yaml`**: model path, topics, output resolution, rate limit,
     debug outputs.
 19. **`depth_node.cpp`, minimal version:** subscribe to image + `camera_info`
     (sensor-data QoS, keep only the latest frame), run inference, and publish
     `depth/image` (relative first, no scaling) with the input header, plus
-    `depth/camera_info`. Log the active provider and the inference time.
+    `depth/camera_info`. Log the active backend and the inference time.
 20. **CMake / package.xml:** `depth` executable, parameter library, install
     targets. Add the `depth` arg to
     [bitbots_vision/launch/vision.launch](src/bitbots_vision/launch/vision.launch)
@@ -131,30 +155,37 @@ because everything can be checked on synthetic data).
     robust depth per box, back-project, transform via TF, and publish
     `soccer_vision_3d_msgs` on **separate** topics (new dependency
     `soccer_vision_3d_msgs`).
-24. **Simulation check:** wire the `depth` arg through the bringup launch
+24. **TensorRT backend:** implement `DepthTensorRtHandler` on top of the shared
+    engine code from step 11.2, prefer it in the `depth` node when it is
+    compiled in, and fall back to ONNX Runtime when it fails to load (§6.1).
+    Compare its depth with the ONNX Runtime output on the sample frames from
+    step 4, because the engine runs in mixed FP16/FP32 precision (§9). Needs a
+    machine with TensorRT and CUDA.
+25. **Simulation check:** wire the `depth` arg through the bringup launch
     files (§8.3) and run `mujoco_simulation.launch.py` with `depth:=true`.
     Compare the published ball/robot distances with the simulation's ground
     truth.
 
 ### Phase F: Models, dependencies, benchmarks (approval needed, §5, §7, §9, §11)
 
-25. **Propose the Pixi layout to the team** (§7, Q1) and get it confirmed. Only
+26. **Propose the Pixi layout to the team** (§7, Q1) and get it confirmed. Only
     then build the `bitbots_model_da3_*` packages with rattler-build, upload
     them to `conda-misc`, add the `depth` feature/environment to
     [pixi.toml](pixi.toml), and regenerate `pixi.lock`. Check that
     `pixi install -e depth` solves on both platforms.
-26. **Dev-PC benchmark** of all exported variants (§11.1).
-27. **Jetson benchmark**, only with explicit approval (§11.2). Its results
-    decide Q2 (WebGPU vs. TensorRT build) and Q5 (resolution, rate limit).
-28. **Choose the model** and pin its package (§11.3). Decide with the team
+27. **Dev-PC benchmark** of all exported variants (§11.1).
+28. **Jetson benchmark**, only with explicit approval (§11.2). Its results
+    settle what is left of Q2 (does DA3 run on TensorRT) and Q5 (resolution,
+    rate limit).
+29. **Choose the model** and pin its package (§11.3). Decide with the team
     whether to replace, fuse with, or complement the IPM positions (Q3).
 
 ### Phase G: Finishing up (§8.4, §12, §13)
 
-29. **Documentation:** `depth_anything.rst`, README, package description,
+30. **Documentation:** `depth_anything.rst`, README, package description,
     launch arg docs, licences.
-30. **Optional:** rosbag topics and monitoring configs (§8.4).
-31. **Go through the validation checklist** (§13): full workspace build and
+31. **Optional:** rosbag topics and monitoring configs (§8.4).
+32. **Go through the validation checklist** (§13): full workspace build and
     test, `pixi run -e default format`, review the diff, and open a PR
     against `main`.
 
@@ -164,12 +195,12 @@ because everything can be checked on synthetic data).
 
 | # | Decision | Consequence for this plan |
 |---|----------|---------------------------|
-| D1 | **Target compute:** NVIDIA Jetson GPU on the robot. Developer PCs with an NVIDIA GPU are used for simulation testing and example images. | Both `linux-aarch64` (Jetson) and `linux-64` (dev PC) must be supported. See §9 for the execution provider per platform. |
+| D1 | **Target compute:** NVIDIA Jetson GPU on the robot. Developer PCs with an NVIDIA GPU are used for simulation testing and example images. | Both `linux-aarch64` (Jetson) and `linux-64` (dev PC) must be supported. See §9 for the inference backend per platform. |
 | D2 | **Use:** distances to obstacles, robots and the ball. **Not** used for localisation (IPM already covers it). | Depth must be **metric** at the detected objects. A metric model or scale recovery is required (§10). Localisation packages stay unchanged. |
 | D3 | **Model:** CC BY-NC 4.0 is acceptable (university project), so every DA3 variant may be used. DA3-Small and DA3-Base are considered safe for the compute budget; DA3-Large may fit. The final choice follows benchmarks. | The pipeline must support several variants with no code change (model = data package). A benchmark step is part of the plan (§11). |
-| D4 | **No PyTorch** in the workspace. Depth-specific additions go into a **dedicated Pixi feature** rather than `feature.ros`. | Runtime uses ONNX Runtime only. The dedicated feature holds the DA3 model packages (§7). |
+| D4 | **No PyTorch** in the workspace. Depth-specific additions go into a **dedicated Pixi feature** rather than `feature.ros`. | Runtime uses ONNX Runtime and, on the Jetson, the TensorRT installation from JetPack. The dedicated feature holds the DA3 model packages (§7). |
 | D5 | **Fork** the GerdsenAI wrapper. Do **not** run the wrapper on the robot (or in the workspace at all). The fork is used only as a source for ONNX export and reference code. | No `src/lib` import, no `.gitrepo`, no wrapper patches in this repository. Export runs in the fork's own environment (§4). |
-| D6 | **ONNX export**, and **extend `bitbots_vision`** (tutor's recommendation) instead of creating a separate package. DA3 runs as a **separate `depth` node** (own executable) in that package, not inside the existing `VisionNode`. | The depth code, parameters, launch, and tests live in `bitbots_vision` and share its ONNX Runtime setup and model path handling (§6). Because it is a separate node, DA3 latency does not slow down RF-DETR, and depth can be rate-limited or disabled on its own. |
+| D6 | **ONNX export**, and **extend `bitbots_vision`** (tutor's recommendation) instead of creating a separate package. DA3 runs as a **separate `depth` node** (own executable) in that package, not inside the existing `VisionNode`. | The depth code, parameters, launch, and tests live in `bitbots_vision` and share its inference backends (TensorRT and ONNX Runtime) and model path handling (§6). Because it is a separate node, DA3 latency does not slow down RF-DETR, and depth can be rate-limited or disabled on its own. |
 
 ---
 
@@ -184,18 +215,25 @@ because everything can be checked on synthetic data).
 | Platforms | `linux-64` and `linux-aarch64` (CI builds on both) | [pixi.toml](pixi.toml), [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | Camera | ZED Mini via imported `zed-ros2-wrapper`, ZED SDK stereo depth disabled | [vision.launch](src/bitbots_misc/bitbots_bringup/launch/vision.launch), [common_stereo.yaml](src/lib/zed-ros2-wrapper/zed_wrapper/config/common_stereo.yaml) |
 | Image topics | `zed/zed_node/rgb/image_rect_color` (`bgra8`) and `zed/zed_node/rgb/camera_info`; the MuJoCo sim publishes the same topics | [visionparams.yaml](src/bitbots_vision/config/visionparams.yaml), [simulation.py](src/bitbots_simulation/bitbots_mujoco_sim/bitbots_mujoco_sim/simulation.py) |
-| C++ NN inference | `bitbots_vision` runs RF-DETR through ONNX Runtime (`libonnxruntime-webgpu`, self-built, `conda-misc` channel) with a TensorRT → CUDA → WebGPU → CPU fallback chain | [rfdetr_handler.cpp](src/bitbots_vision/src/rfdetr_handler.cpp), [rfdetr_vision.rst](src/bitbots_vision/docs/manual/rfdetr_vision.rst), [CMakeLists.txt](src/bitbots_vision/CMakeLists.txt) |
+| C++ NN inference | `bitbots_vision` has two RF-DETR backends behind `RfdetrHandlerInterface`: `TensorRtHandler` (native TensorRT, compiled in only when TensorRT and CUDA are found at build time, then preferred) and `RfdetrHandler` (ONNX Runtime, always built, also the runtime fallback) | [tensorrt_handler.cpp](src/bitbots_vision/src/tensorrt_handler.cpp), [rfdetr_handler.cpp](src/bitbots_vision/src/rfdetr_handler.cpp), [vision_node.cpp](src/bitbots_vision/src/vision_node.cpp) (`create_handler`), [rfdetr_vision.rst](src/bitbots_vision/docs/manual/rfdetr_vision.rst), [CMakeLists.txt](src/bitbots_vision/CMakeLists.txt) |
 | Python NN inference | conda-forge `onnxruntime` (CPU only) | [pixi.toml](pixi.toml) `[feature.ros.dependencies]` |
 | Model distribution | Model directories shipped as `bitbots_model_*` conda packages from `conda-misc`; the vision node resolves a package name to `$CONDA_PREFIX/share/bitbots_model_<name>` | [pixi.toml](pixi.toml), [vision_parameters.yaml](src/bitbots_vision/config/vision_parameters.yaml) |
 | 3D object positions | `soccer_ipm` projects 2D detections onto the ground plane and publishes `soccer_vision_3d_msgs` | [ipm.launch](src/bitbots_misc/bitbots_ipm/launch/ipm.launch), [src/lib/soccer_ipm](src/lib/soccer_ipm) |
 | GPU monitoring | `system_monitor` supports Jetson GPUs via sysfs | [gpu.py](src/bitbots_misc/system_monitor/system_monitor/gpu.py) |
 
-**Important finding on ONNX Runtime providers:** the `libonnxruntime-webgpu`
-package (both `linux-64` and `linux-aarch64`) ships only the core
-`libonnxruntime.so`, without the separate CUDA/TensorRT provider libraries.
-The TensorRT/CUDA registration in `RfdetrHandler` therefore falls back, and
-the effective GPU path today is **WebGPU (Vulkan)**, on the dev PC and the
-Jetson alike. See §9 for what this means for DA3.
+**Two different things are called "TensorRT" here:**
+
+- The **native backend** (`TensorRtHandler`) uses the TensorRT installation of
+  the system (JetPack) directly and bypasses ONNX Runtime. This is the GPU
+  path on the Jetson, provided TensorRT and CUDA are found at build time.
+- The **ONNX Runtime TensorRT/CUDA providers** stay unusable: the
+  `libonnxruntime-webgpu` package (both `linux-64` and `linux-aarch64`) ships
+  only the core `libonnxruntime.so`, without the separate provider libraries.
+  Inside `RfdetrHandler`, the effective GPU path is therefore still **WebGPU
+  (Vulkan)**.
+
+Without a system TensorRT (typical dev PC, CI), only the ONNX Runtime backend
+is built. See §9 for what this means for DA3.
 
 ### 2.2 DA3 model family (from the upstream model cards)
 
@@ -226,7 +264,7 @@ with input resizing during export (§4).
   conda-misc: bitbots_model_da3_<variant>   ──►  Pixi feature `depth` (this repo)
                                                    │
   zed/zed_node/rgb/image_rect_color ─┐             ▼
-  zed/zed_node/rgb/camera_info  ─────┴──►  bitbots_vision `depth` node (C++, ONNX Runtime)
+  zed/zed_node/rgb/camera_info  ─────┴──►  bitbots_vision `depth` node (C++, TensorRT or ONNX Runtime)
                                            (separate from the RF-DETR `vision` node)
                                                    │
                        depth image / camera_info / confidence (metric, §10)
@@ -259,15 +297,28 @@ with input resizing during export (§4).
      node only has to resize and convert to float. This prevents mismatches
      between export and runtime pre-processing.
    - targets an opset supported by the ONNX Runtime version in
-     [pixi.toml](pixi.toml), simplifies the graph, and produces fp32 and fp16
-     variants (consistent with the RF-DETR fp16 exports).
+     [pixi.toml](pixi.toml), simplifies the graph, and has only static shapes.
+     The fp32 export is mandatory, because the TensorRT backend builds its
+     engine from it and picks FP16 per layer itself. An fp16 export is an
+     optional extra for the ONNX Runtime backend.
+   - uses only operators that the ONNX parser of the JetPack TensorRT version
+     can import. `LayerNormalization` is already handled at load time by
+     [onnx_layernorm_decomposition.hpp](src/bitbots_vision/include/bitbots_vision/onnx_layernorm_decomposition.hpp),
+     but only for nodes in the top-level graph. Check that the decomposition
+     reports no skipped nodes for DA3. Other unsupported operators have to be
+     replaced in the export.
    - runs a **parity check** of ONNX Runtime vs. PyTorch on sample frames
      (rosbag and MuJoCo images), including the metric conversion for
      `DA3METRIC-LARGE`.
    - writes the model directory described in §5.
-4. Check ONNX Runtime's session logs with the WebGPU provider for nodes that
-   fall back to CPU. Unsupported operators silently split the graph and
-   destroy performance. Fix them in the export wrapper where possible.
+4. Check the export on both backends. They fail differently:
+   - *ONNX Runtime/WebGPU:* unsupported operators silently fall back to CPU,
+     split the graph, and destroy performance. Look for them in the session
+     logs.
+   - *TensorRT:* unsupported operators make the engine build fail, with the
+     parser errors in the log. The node then falls back to ONNX Runtime.
+
+   Fix problems in the export wrapper where possible.
 
 ---
 
@@ -298,8 +349,10 @@ without code changes, e.g.:
 - licence identifier.
 
 Package names should encode variant, resolution, and precision (e.g.
-`bitbots_model_da3_small_<res>_fp16`). Never commit ONNX files or TensorRT
-engines to this repository.
+`bitbots_model_da3_small_<res>_fp32`). The TensorRT backend needs the fp32
+package. Never commit ONNX files or TensorRT engines to this repository, and do
+not ship engines in the model packages: they are built and cached on the robot
+(§9).
 
 ---
 
@@ -311,15 +364,35 @@ DA3 is added to [src/bitbots_vision](src/bitbots_vision) as a second
 executable, `depth`, next to the existing `vision` executable. Both nodes
 follow the same structure and share code where it makes sense.
 
-- **C++**, because the only GPU-capable ONNX Runtime in the workspace is the
-  C++ `libonnxruntime-webgpu`. The Python `onnxruntime` is CPU only.
+- **C++**, because both GPU backends are C++: the native TensorRT code and
+  `libonnxruntime-webgpu`. The Python `onnxruntime` is CPU only.
+- **Same backend pattern as RF-DETR.** `RfdetrHandlerInterface` returns
+  detections and line masks, so it cannot be reused for depth. The `depth`
+  node gets its own small `DepthHandlerInterface` with two implementations,
+  and selects them like `VisionNode::create_handler` does: TensorRT if it is
+  compiled in (`BITBOTS_VISION_HAS_TENSORRT`), ONNX Runtime otherwise or when
+  the TensorRT backend fails to load, with the choice logged.
 - **Shared ONNX Runtime setup.** The execution-provider fallback and the
   CPU-only retry currently live in
   [rfdetr_handler.cpp](src/bitbots_vision/src/rfdetr_handler.cpp). Extract
   them into a small helper (e.g. `onnx_session.hpp`/`.cpp`) in
-  `bitbots_vision_lib`, used by both `RfdetrHandler` and the new
-  `DepthHandler`. This is a behaviour-preserving refactor and is covered by
-  the existing `test_rfdetr_handler`.
+  `bitbots_vision_lib`, used by `RfdetrHandler` and `DepthOnnxHandler`. This
+  is a behaviour-preserving refactor and is covered by the existing
+  `test_rfdetr_handler`.
+- **Shared TensorRT engine code.** `TensorRtHandler` mixes generic engine
+  handling with RF-DETR specifics. Extract the generic part (e.g.
+  `tensorrt_engine.hpp`/`.cpp`, compiled only with TensorRT), used by
+  `TensorRtHandler` and `DepthTensorRtHandler`:
+  - *generic:* engine build including the `LayerNormalization` decomposition,
+    the engine cache, CUDA buffers and stream, CUDA graph capture, inference;
+  - *becomes a parameter:* ONNX file name, cache file prefix, engine build
+    revision, and the modules whose LayerNormalizations may stay in FP16
+    (`kFp16LayerNormModule` is specific to the RF-DETR line head);
+  - *stays in `TensorRtHandler`:* binding names, shape checks, and RF-DETR
+    pre- and post-processing.
+
+  Existing RF-DETR engine caches should stay valid, so keep their file names.
+  No unit test covers this refactor, see step 12 in §0.
 - **Shared model path resolution.** `resolve_model_path` is currently a
   private method of `VisionNode` in
   [vision_node.cpp](src/bitbots_vision/src/vision_node.cpp). Move it into
@@ -333,15 +406,21 @@ follow the same structure and share code where it makes sense.
     (§5). It stays separate from the existing
     [model_config.hpp](src/bitbots_vision/include/bitbots_vision/model_config.hpp),
     which requires RF-DETR detection classes.
-  - `depth_handler.hpp/.cpp`: ONNX session, input/output introspection, and
-    inference. Goes into `bitbots_vision_lib`.
+  - `depth_handler_interface.hpp`: the common interface (set image, run
+    inference, return the raw depth and the optional confidence).
+  - `depth_onnx_handler.hpp/.cpp` and `depth_tensorrt_handler.hpp/.cpp`: the
+    two backends with input/output introspection. They go into
+    `bitbots_vision_lib`, the TensorRT one only when TensorRT is found.
   - `depth_node.cpp`: the ROS node and the `depth` executable.
 - **Parameters:** a second `generate_parameter_library` target, e.g.
   `depth_parameters` from `config/depth_parameters.yaml`, so that the
   parameter sets of the two nodes stay independent.
 - **[CMakeLists.txt](src/bitbots_vision/CMakeLists.txt):** add the new
   sources to the existing libraries, add the `depth` executable and its
-  parameter library, and add both to the `install(TARGETS ...)` list.
+  parameter library, and add both to the `install(TARGETS ...)` list. The
+  TensorRT sources go into the existing `BITBOTS_VISION_HAS_TENSORRT` block.
+  The TensorRT search, include flags, and compile definition are inherited
+  from `bitbots_vision_lib`.
 - **[package.xml](src/bitbots_vision/package.xml):** new dependencies
   `tf2_ros` (scale recovery, §10.2) and `soccer_vision_3d_msgs` (object
   distances, §10.3). Both are already in the workspace. Update the package
@@ -356,7 +435,7 @@ follow the same structure and share code where it makes sense.
   the shared GPU (§9).
 - Pre-processing: `bgra8` → RGB, resize to the model input resolution, and
   convert to a float tensor (normalisation is in the graph, §4).
-- Inference through ONNX Runtime with the shared provider chain (§6.1, §9).
+- Inference through the selected backend (§6.1, §9).
 - Post-processing:
   - metric models: convert to metres using the focal length from
     `camera_info`, scaled to the model input resolution (§10.1).
@@ -370,8 +449,10 @@ follow the same structure and share code where it makes sense.
 - A parameter controls whether depth is published at model resolution
   (cheaper; consumers use the scaled `camera_info`) or resized to the camera
   resolution.
-- Logs inference time and the active execution provider at start-up, as the
-  `vision` node does.
+- Logs the active backend at start-up, as the `vision` node does, and the
+  inference time.
+- If no backend can load the model, the node keeps running, publishes nothing,
+  and repeatedly logs an error, as the `vision` node does.
 
 ### 6.3 Tests
 
@@ -382,11 +463,14 @@ existing ones:
 - unit tests for the depth processing code: intrinsics scaling, metric
   conversion, scale-recovery estimator (synthetic data), pixel ↔ ray
   back-projection, and DA3 model config parsing.
-- a `DepthHandler` test that is skipped when no DA3 model package is
+- a `DepthOnnxHandler` test that is skipped when no DA3 model package is
   installed, so `pixi run -e default test` still works in CI without the
   `depth` feature.
-- the existing `RfdetrHandler` tests must still pass after the shared ONNX
-  Runtime helper is extracted.
+- a `DepthTensorRtHandler` test, registered only when TensorRT is found, that
+  compares its depth with the ONNX Runtime output on the same image. CI cannot
+  run it, so run it on a Jetson or a PC with TensorRT.
+- the existing `RfdetrHandler` and `LayerNormalization` decomposition tests
+  must still pass after the shared backend code is extracted.
 
 ---
 
@@ -399,7 +483,8 @@ existing ones:
 The depth node needs no new runtime libraries. ONNX Runtime, OpenCV,
 `cv_bridge`, TF, and the soccer message packages are already in
 `feature.ros`, so `bitbots_vision` keeps building in the `default`
-environment and in CI.
+environment and in CI. TensorRT and CUDA are not Pixi dependencies: they come
+from the JetPack installation on the robot and are searched at build time.
 
 Per D4, the DA3 model packages go into a dedicated feature so that `default`
 and CI do not download large models:
@@ -490,23 +575,46 @@ The existing `vision` node stays as it is.
 
 ---
 
-## 9. Execution provider per platform
+## 9. Inference backend per platform
 
-| Platform | Today (`libonnxruntime-webgpu`) | Possible improvement |
-|----------|---------------------------------|----------------------|
-| Dev PC, NVIDIA GPU (`linux-64`) | WebGPU over Vulkan; CPU fallback | Sufficient for simulation and example images. Dev-PC timings are **not** representative of the Jetson. |
-| Jetson (`linux-aarch64`) | WebGPU over Vulkan (Jetson Vulkan driver); CPU fallback | ONNX Runtime with the TensorRT (or CUDA) provider built against the Jetson's JetPack/TensorRT, shipped e.g. as an additional `conda-misc` package or via the robot setup. `bitbots_vision` would benefit too. Needs a separate team decision. |
+| Platform | Backend | Remarks |
+|----------|---------|---------|
+| Jetson (`linux-aarch64`) | Native TensorRT from JetPack, if found at build time; otherwise ONNX Runtime with WebGPU over Vulkan; CPU fallback | Intended path on the robot. |
+| Dev PC, NVIDIA GPU (`linux-64`) | ONNX Runtime with WebGPU over Vulkan; CPU fallback | Sufficient for simulation and example images. With a system-wide TensorRT and CUDA, the TensorRT backend is built here too. Dev-PC timings are **not** representative of the Jetson. |
+| CI | ONNX Runtime on CPU | The TensorRT code is neither compiled nor tested. |
 
-Notes:
+What DA3 gets from the existing TensorRT backend (details in
+[rfdetr_vision.rst](src/bitbots_vision/docs/manual/rfdetr_vision.rst)):
 
-- RF-DETR and DA3 share one Jetson GPU. Measure both together (§11) and use
-  the node's rate limiting if needed.
-- If the TensorRT provider is adopted, enable its engine cache in a
-  robot-local directory. Engines are device- and TensorRT-version-specific:
-  build them on the robot and never commit them.
+- an engine cache outside the Pixi environment, separated by model directory
+  name, TensorRT version, and build revision,
+- the `LayerNormalization` decomposition for older TensorRT parsers,
+- FP16 where the platform supports it, and CUDA graph capture.
+
+What still has to be checked for DA3:
+
+- **Operator support.** The backend has only been used with RF-DETR. Whether
+  the JetPack TensorRT version parses the DA3 graph is open (§0, step 17).
+- **FP16 accuracy.** Which layers may run in FP16 was measured for RF-DETR
+  only. Start with all LayerNormalization variance computations in FP32, and
+  compare the depth with the fp32 ONNX Runtime output.
+- **First start.** The engine is built on the robot at the first start, which
+  can take minutes. Build the cache before a game, and again after every model
+  or TensorRT change. Engines are tied to the device and are never committed.
+- **Shared GPU.** RF-DETR and DA3 run in separate processes on one Jetson GPU,
+  each with its own engine and memory. Measure both together (§11) and use the
+  node's rate limiting if needed.
+- **JetPack upgrade.** The backend uses an API that newer TensorRT versions
+  remove. Because of the shared engine code (§6.1), it has to be ported only
+  once for both models.
+
+For the ONNX Runtime fallback:
+
 - Check WebGPU fp16 support on the Jetson before relying on fp16 exports.
   `RfdetrHandler` already handles session creation failures with a CPU
   retry.
+- `BITBOTS_VISION_FORCE_CPU` only affects the ONNX Runtime backend. A node with
+  the TensorRT backend compiled in ignores it.
 
 ---
 
@@ -573,13 +681,15 @@ Localisation (`bitbots_localization`) is not changed (D2).
 ## 11. Benchmark and model selection (D3)
 
 Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
-`DA3METRIC-LARGE`), each export resolution, and fp32/fp16:
+`DA3METRIC-LARGE`) and each export resolution (on ONNX Runtime also fp32
+against fp16):
 
 1. **Dev PC:** functional check in MuJoCo and on rosbags. Use the
    simulation's ground-truth ball/robot positions to measure distance error
    (note the sim-to-real gap).
 2. **Jetson** (only with explicit approval; no motion needed): run
-   `vision_standalone.launch depth:=true` and record
+   `vision_standalone.launch depth:=true`, check in the log that both nodes
+   really use the TensorRT backend and did not fall back, and record
    - DA3 latency and achieved rate,
    - RF-DETR rate with and without DA3,
    - GPU/CPU load and memory through `system_monitor`,
@@ -596,9 +706,11 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
   [rfdetr_vision.rst](src/bitbots_vision/docs/manual/rfdetr_vision.rst)
   (e.g. `depth_anything.rst`, linked from
   [index.rst](src/bitbots_vision/docs/index.rst)) describing the `depth`
-  node, the topics, the DA3 model directory layout, metric vs. relative
-  handling, the `depth` Pixi environment, and the export workflow (with a
+  node, the topics, the DA3 model directory layout, the inference backends,
+  metric vs. relative handling, the `depth` Pixi environment, and the export workflow (with a
   link to the fork).
+- Update [rfdetr_vision.rst](src/bitbots_vision/docs/manual/rfdetr_vision.rst)
+  where it describes code that moves into the shared helpers (§6.1).
 - Update [src/bitbots_vision/README.md](src/bitbots_vision/README.md) and the
   `package.xml` description to mention the depth node.
 - State each model's licence. CC BY-NC 4.0 variants are acceptable for this
@@ -619,11 +731,13 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
 5. Offline: play a rosbag with the ZED image and `camera_info` topics, run
    `bitbots_vision/launch/vision.launch depth:=true`, then check that the
    RF-DETR outputs are unchanged, `ros2 topic hz`, stamps and frames on
-   `depth/image`, and the active execution provider in the log.
+   `depth/image`, and the active backend in the log.
 6. Simulation: `ros2 launch bitbots_bringup mujoco_simulation.launch.py`
    with `depth:=true`. Verify `use_sim_time` and compare object distances
    with ground truth.
-7. Jetson: benchmark as in §11 (explicit approval required).
+7. Jetson (explicit approval required): `bitbots_vision` builds with the
+   TensorRT backend, RF-DETR output is unchanged after the refactor, the DA3
+   depth matches the ONNX Runtime output, and the benchmark from §11 is done.
 8. `pixi run -e default build` and `pixi run -e default test` still pass for
    the whole workspace.
 9. `pixi run -e default format`, then review the diff.
@@ -636,13 +750,13 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
 |-----------------|--------|
 | Fork of GerdsenAI wrapper (separate repo) | ONNX export + parity tooling; PyTorch lives only there |
 | `conda-misc` channel | `bitbots_model_da3_*` packages (ONNX + `model_config.yaml` + licence) |
-| [src/bitbots_vision](src/bitbots_vision) | New `depth` executable, `DepthHandler`, depth processing and model config, `depth_parameters` library, `depthparams.yaml`, tests, docs. ONNX session setup and model path resolution extracted into shared helpers used by both nodes. |
+| [src/bitbots_vision](src/bitbots_vision) | New `depth` executable, `DepthHandlerInterface` with an ONNX Runtime and a TensorRT backend, depth processing and model config, `depth_parameters` library, `depthparams.yaml`, tests, docs. ONNX session setup, TensorRT engine code, and model path resolution extracted into shared helpers used by both nodes. |
 | [bitbots_vision/launch/vision.launch](src/bitbots_vision/launch/vision.launch) | `depth` arg that starts the `depth` node |
 | [bitbots_vision/package.xml](src/bitbots_vision/package.xml) | `tf2_ros`, `soccer_vision_3d_msgs` dependencies; description update |
 | [pixi.toml](pixi.toml) / `pixi.lock` | New `depth` feature (model packages) + `depth` environment; later added to the robot environment (after team approval) |
 | [bitbots_bringup launch files](src/bitbots_misc/bitbots_bringup/launch) | `depth` arg propagated through vision/standalone/highlevel/teamplayer/MuJoCo launches |
 | [rosbag_record.launch.py](src/bitbots_misc/bitbots_bringup/launch/rosbag_record.launch.py), monitoring configs | Optional topics / visualisation |
-| Robot setup (only if adopted) | ONNX Runtime build with TensorRT provider for Jetson (§9) |
+| Robot setup | No new software: TensorRT and CUDA come from JetPack. Build the DA3 engine cache once per robot and model (§9) |
 
 ---
 
@@ -650,8 +764,10 @@ Run for each candidate (`DA3-SMALL`, `DA3-BASE`, `DA3-LARGE-1.1`,
 
 1. Pixi layout for the robot during evaluation: add `depth` to `robot` or
    create `robot_depth`? (§7)
-2. Jetson: stay with WebGPU, or build ONNX Runtime with the TensorRT provider?
-   (§9)
+2. Jetson backend: mostly settled by the native TensorRT backend. An ONNX
+   Runtime build with the TensorRT provider is no longer needed. Still open:
+   does the JetPack TensorRT version parse DA3, and is its FP16 depth accurate
+   enough? If not, DA3 falls back to WebGPU. (§9)
 3. Object distances: replace, fuse with, or complement the `soccer_ipm`
    positions? (§10.3)
 4. Name and owner of the fork, and who builds and uploads the `conda-misc`

@@ -128,7 +128,8 @@ generate_parameter_library(vision_parameters config/vision_parameters.yaml)
 add_library(
   bitbots_vision_processing SHARED
   src/rfdetr_processing.cpp src/debug_image.cpp src/model_config.cpp
-  src/model_path.cpp src/onnx_layernorm_decomposition.cpp)
+  src/model_path.cpp src/depth_model_config.cpp
+  src/onnx_layernorm_decomposition.cpp)
 
 target_include_directories(
   bitbots_vision_processing

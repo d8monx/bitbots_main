@@ -143,7 +143,7 @@ ament_target_dependencies(bitbots_vision_processing PUBLIC rclcpp)
 # Full vision library (includes the inference handler(s)) – used by the node and
 # handler tests
 # ---------------------------------------------------------------------------
-set(BITBOTS_VISION_LIB_SOURCES src/rfdetr_handler.cpp)
+set(BITBOTS_VISION_LIB_SOURCES src/rfdetr_handler.cpp src/onnx_session.cpp)
 if(BITBOTS_VISION_HAS_TENSORRT)
   list(APPEND BITBOTS_VISION_LIB_SOURCES src/tensorrt_handler.cpp)
 endif()
@@ -245,6 +245,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_rfdetr_handler test/test_rfdetr_handler.cpp)
   target_link_libraries(test_rfdetr_handler bitbots_vision_lib)
+
+  ament_add_gtest(test_onnx_session test/test_onnx_session.cpp)
+  target_link_libraries(test_onnx_session bitbots_vision_lib)
 endif()
 
 install(TARGETS vision bitbots_vision_lib bitbots_vision_processing

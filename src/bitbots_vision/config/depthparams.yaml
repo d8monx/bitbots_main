@@ -1,0 +1,13 @@
+bitbots_depth:
+  ros__parameters:
+    topics:
+      image: "zed/zed_node/rgb/image_rect_color"
+      depth: "depth/image"
+      debug_image: "depth/debug_image"
+
+    model:
+      # Model directory: must contain onnx/model.onnx and model_config.yaml
+      # The weights are not part of the repository and have to be downloaded before the build.
+      path: "$(find-pkg-share bitbots_vision)/models/da3-small"
+
+    debug_active: true

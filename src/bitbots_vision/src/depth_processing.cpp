@@ -23,4 +23,15 @@ std::vector<float> preprocess_image_depth(const cv::Mat& bgr, const DepthModelCo
   return tensor;
 }
 
+cv::Mat colorize_depth(const cv::Mat& depth) {
+  double min, max;
+  cv::minMaxLoc(depth, &min, &max);
+  // Map the nearest depth to 255 and the farthest to 0. A constant depth has no range to scale.
+  const double scale = max > min ? 255.0 / (max - min) : 0.0;
+  cv::Mat inverted, colored;
+  depth.convertTo(inverted, CV_8UC1, -scale, max * scale);
+  cv::applyColorMap(inverted, colored, cv::COLORMAP_TURBO);
+  return colored;
+}
+
 }  // namespace bitbots_vision::processing

@@ -1,0 +1,28 @@
+bitbots_depth:
+  topics:
+    image:
+      type: string
+      description: "ROS topic of the input image"
+      read_only: true
+    depth:
+      type: string
+      description: "ROS topic to publish the depth image (32FC1)"
+      read_only: true
+    debug_image:
+      type: string
+      description: "ROS topic to publish the colored depth image"
+      read_only: true
+
+  model:
+    path:
+      type: string
+      description: >
+        Path to the depth model directory.
+        Must contain 'onnx/model.onnx' and 'model_config.yaml'.
+        If the path does not exist, we try to resolve it as
+        '$CONDA_PREFIX/share/bitbots_model_<value>', resolving it as a conda package name instead.
+      read_only: true
+
+  debug_active:
+    type: bool
+    description: "Enable publishing of the colored depth image"

@@ -121,6 +121,7 @@ endif()
 # -----------------------------------------------------------------------------
 
 generate_parameter_library(vision_parameters config/vision_parameters.yaml)
+generate_parameter_library(depth_parameters config/depth_parameters.yaml)
 
 # ---------------------------------------------------------------------------
 # Processing library (no ONNX dependency) – used by tests and the handler
@@ -225,6 +226,15 @@ ament_target_dependencies(
   vision_msgs)
 
 # ---------------------------------------------------------------------------
+# depth node executable
+# ---------------------------------------------------------------------------
+add_executable(depth src/depth_node.cpp)
+
+target_link_libraries(depth bitbots_vision_lib depth_parameters)
+
+ament_target_dependencies(depth backward_ros cv_bridge rclcpp sensor_msgs)
+
+# ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 if(BUILD_TESTING)
@@ -249,6 +259,9 @@ if(BUILD_TESTING)
                   test/test_onnx_layernorm_decomposition.cpp)
   target_link_libraries(test_onnx_layernorm_decomposition bitbots_vision_lib)
 
+  ament_add_gtest(test_depth_processing test/test_depth_processing.cpp)
+  target_link_libraries(test_depth_processing bitbots_vision_processing)
+
   ament_add_gtest(test_rfdetr_handler test/test_rfdetr_handler.cpp)
   target_link_libraries(test_rfdetr_handler bitbots_vision_lib)
 
@@ -262,10 +275,11 @@ if(BUILD_TESTING)
     PRIVATE BITBOTS_VISION_MODELS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/models")
 endif()
 
-install(TARGETS vision bitbots_vision_lib bitbots_vision_processing
+install(TARGETS vision depth bitbots_vision_lib bitbots_vision_processing
         DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY models DESTINATION share/${PROJECT_NAME})
 
 ament_package()

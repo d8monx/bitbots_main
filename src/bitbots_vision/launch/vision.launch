@@ -4,6 +4,8 @@
          description="true: activates simulation time" />
     <arg name="debug" default="false"
          description="true: activates publishing of the debug image" />
+    <arg name="depth" default="false"
+         description="Whether the depth estimation should be started" />
 
     <node pkg="bitbots_vision" exec="vision" name="bitbots_vision" output="screen">
         <!-- Set vision config -->
@@ -11,4 +13,12 @@
         <param name="components.debug_active" value="$(var debug)" />
         <param name="use_sim_time" value="$(var sim)" />
     </node>
+
+    <group if="$(var depth)">
+        <node pkg="bitbots_vision" exec="depth" name="bitbots_depth" output="screen">
+            <!-- Set depth config, the substitutions are needed for the model path -->
+            <param from="$(find-pkg-share bitbots_vision)/config/depthparams.yaml" allow_substs="true" />
+            <param name="use_sim_time" value="$(var sim)" />
+        </node>
+    </group>
 </launch>

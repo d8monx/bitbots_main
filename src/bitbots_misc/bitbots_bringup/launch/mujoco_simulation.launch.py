@@ -28,6 +28,7 @@ TEAMPLAYER_ARGS = [
     ("path_planning", "Whether the path planning should be started"),
     ("teamcom", "Whether the team communication system should be started"),
     ("vision", "Whether the vision system should be started"),
+    ("depth", "Whether the depth estimation should be started, needs vision"),
     ("world_model", "Whether the world model should be started"),
     ("monitoring", "Whether the system monitor and udp bridge should be started"),
     ("record", "Whether the ros bag recording should be started"),

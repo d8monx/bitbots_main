@@ -4,11 +4,13 @@
     <arg name="sim" default="false" description="true: activates simulation time, switches to simulation color settings and deactivates launching of an image provider" />
     <arg name="camera" default="true" description="true: launches an image provider to get images from a camera (unless sim:=true)" />
     <arg name="debug" default="false" description="true: activates publishing of several debug images" />
+    <arg name="depth" default="false" description="Whether the depth estimation should be started" />
 
     <!-- Start the vision-->
     <include file="$(find-pkg-share bitbots_vision)/launch/vision.launch">
         <arg name="sim" value="$(var sim)" />
         <arg name="debug" value="$(var debug)" />
+        <arg name="depth" value="$(var depth)" />
     </include>
 
     <!-- Start the camera only when necessary -->

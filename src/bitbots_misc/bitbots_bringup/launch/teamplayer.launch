@@ -11,6 +11,7 @@
     <arg name="sim" default="false" description="Whether the robot is running in simulation or on real hardware" />
     <arg name="teamcom" default="true" description="Whether the team communication system should be started" />
     <arg name="vision" default="true" description="Whether the vision system should be started" />
+    <arg name="depth" default="false" description="Whether the depth estimation should be started" />
     <arg name="world_model" default="true" description="Whether the world model should be started"/>
     <arg name="monitoring" default="false" description="Whether the system monitor and udp bridge should be started" />
     <arg name="record" default="false" description="Whether the ros bag recording should be started" />
@@ -58,6 +59,7 @@
         <arg name="sim" value="$(var sim)" />
         <arg name="teamcom" value="$(var teamcom)" />
         <arg name="vision" value="$(var vision)" />
+        <arg name="depth" value="$(var depth)" />
         <arg name="world_model" value="$(var world_model)" />
         <arg name="whistle_detector" value="$(var whistle_detector)" />
     </include>

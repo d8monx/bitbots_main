@@ -13,7 +13,7 @@ Depth Anything 3 (DA3) als eigener `depth`-Node in `bitbots_vision`, um Distanze
 | Ausführlicher Plan | `DEPTH_ANYTHING_3_INTEGRATION.md`. „Schritt N“ meint immer Abschnitt 0 dort, nicht §N |
 | Kürzerer, älterer Ablauf | `PLAN.md` (eigene Zählung 0–7) |
 | Antworten auf Grundlagenfragen | `QUESTIONS.md` |
-| Python-Prototyp (ONNX, CPU) | `src/bitbots_vision/da3/onnx_da3.py`, Configs in `src/bitbots_vision/models/da3-*/` |
+| Python-Prototyp (ONNX, CPU) | durch den C++-Handler ersetzt und gelöscht (siehe Git-Historie), Configs in `src/bitbots_vision/models/da3-*/` |
 | Sim-Frames mit Kamerapose | `da3/data/da3_sim_test/` (`frames.json`, `intrinsics.json`) |
 | Auswertungsskripte | `mde_evaluation/scripts/`. README und Maßband-Messungen (`annotations/`) nur auf `origin/mde` |
 | Aufgaben | Obsidian-Planner, „Integrate Depth Anything 3 into bitbots_vision“ |
